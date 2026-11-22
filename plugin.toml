@@ -1,0 +1,10 @@
+id      = "smart-hider"
+name    = "Smart Hider"
+icon    = "eye-slash"
+size    = "small"
+run     = ["python", "main.py"]
+hotkey  = "ctrl+alt+shift+KeyH"
+page_size = [560, 330]
+description = "Hides the notch while a window is under it. Push the pointer to the top edge to bring it back."
+author  = "johndih1"
+version = "1.0.0"
