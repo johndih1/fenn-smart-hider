@@ -17,13 +17,11 @@ Nothing is sent to Fenn unless something on the tile or page changed.
 import sys
 import time
 
-import debug  # DEBUG
 import fenn
 import media
 import winwatch as ww
 
 app = fenn.Plugin()
-dbg = debug.Recorder(app.data_dir)  # DEBUG
 
 DEFAULTS = {
     "enabled": True,      # smart hiding on
@@ -71,7 +69,6 @@ def clean_settings(raw):
 settings = clean_settings(app.load("settings", {}))
 
 status = {"notches": 0, "covering": "", "hidden": 0, "seen": [], "parent": "", "backoff": False, "why": ""}
-VERSION = "1.13.0"
 
 HIDE_SECONDS = 0.30       # hiding animation
 SHOW_SECONDS = 0.36       # showing animation
@@ -183,8 +180,6 @@ class Screen:
         self.above_checked = 0.0
         self.tab_reach_until = 0.0  # music keeps it up, but the user is on their tabs
         self.still_since = time.monotonic()  # Fenn's window(s) last changed
-        self.dbg_moving = self.dbg_revealed = False  # DEBUG
-        self.dbg_under = None  # DEBUG
 
     def hide_offset(self):
         bottom = max(r.bottom for r in self.home.values())
@@ -245,7 +240,6 @@ class Screen:
         for h, r in self.home.items():
             ww.move(h, r.left, r.top - PROBE_PX)
         self.probe_at = now
-        dbg.event("probe_start")  # DEBUG
 
     def finish_probe(self):
         results = {}
@@ -255,7 +249,6 @@ class Screen:
             ww.move(h, r.left, r.top)  # put it back
         self.movable = all(results.values()) if results else None
         self.probe_at = None
-        dbg.event("probe_result", movable=self.movable, windows=results)  # DEBUG
         if self.movable is False:
             print("smart-hider: Fenn holds its notch in place; sliding is not possible", file=sys.stderr)
 
@@ -288,7 +281,6 @@ class Screen:
             self.parked = False
         seconds, easing = (HIDE_SECONDS, ease_in_out) if hidden else (SHOW_SECONDS, ease_out)
         self.anim = (self.offset, target, now, seconds, easing)
-        dbg.event("slide_start", dir="hide" if hidden else "show", offset=self.offset, target=target)  # DEBUG
         save_moved()
 
     def step(self, now):
@@ -302,8 +294,6 @@ class Screen:
         if p < 1.0:
             return True
         self.anim = None
-        dbg.event("slide_done", dir="hide" if self.hidden else "show", offset=self.offset,  # DEBUG
-                  actual=[tuple(ww.raw_rect(h) or ()) for h in self.home])  # DEBUG
         if self.hidden and ww.monitor_above(self.monitor):
             # Sliding up would show it on the monitor above: hide it there.
             for h in self.home:
@@ -353,7 +343,6 @@ class Screen:
             self.parked, self.vis = hidden, 0.0 if hidden else 1.0
             if not hidden:
                 self.clear_effects()
-            dbg.event("instant", dir="hide" if hidden else "show")  # DEBUG
             save_moved()
             return
         now = time.monotonic()
@@ -366,7 +355,6 @@ class Screen:
             self.parked = False
         seconds, easing = (HIDE_SECONDS, ease_in_out) if hidden else (SHOW_SECONDS, ease_out)
         self.fade = (self.vis, 0.0 if hidden else 1.0, now, seconds, easing, mode)
-        dbg.event("inplace_start", dir="hide" if hidden else "show", mode=mode, vis=self.vis)  # DEBUG
         save_moved()
 
     def step_fade(self, now):
@@ -386,7 +374,6 @@ class Screen:
             self.parked = True
         else:
             self.clear_effects()
-        dbg.event("inplace_done", dir="hide" if self.hidden else "show")  # DEBUG
         save_moved()
         return False
 
@@ -469,10 +456,8 @@ def track(wins, now):
         sc = screens.get(n.monitor)
         if sc is None:
             sc = screens[n.monitor] = Screen(n.monitor, n.scale)
-            dbg.event("notch_found", monitor=tuple(n.monitor), scale=n.scale)  # DEBUG
         if current is not None and current is not sc:
             # The monitor layout changed: hand the window over, never share it.
-            dbg.event("handover", hwnd=n.hwnd, to=tuple(n.monitor))  # DEBUG
             current.home.pop(n.hwnd, None)
             current.shape.pop(n.hwnd, None)
         owner[n.hwnd] = sc
@@ -482,19 +467,12 @@ def track(wins, now):
             sc.still_since = now
             learn_collapsed(sc, n.hwnd, raw.bottom - raw.top)
             sc.movable = None  # a new window (e.g. Fenn restarted): test again
-            dbg.event("window_added", hwnd=n.hwnd, rect=tuple(raw), visible=tuple(n.rect))  # DEBUG
             if sc.offset:
                 sc.place()
         elif not sc.busy():
             old = sc.home[n.hwnd]
             if max(abs(a - b) for a, b in zip(old, raw)) > JITTER:
                 sc.still_since = now  # Fenn is moving/resizing it (its own animation)
-                if not sc.dbg_moving:  # DEBUG
-                    sc.dbg_moving = True  # DEBUG
-                    dbg.event("fenn_moving", hwnd=n.hwnd, old=tuple(old), new=tuple(raw))  # DEBUG
-            elif sc.dbg_moving and now - sc.still_since >= SETTLE:  # DEBUG
-                sc.dbg_moving = False  # DEBUG
-                dbg.event("fenn_still", hwnd=n.hwnd, rect=tuple(raw))  # DEBUG
             sc.home[n.hwnd], sc.shape[n.hwnd] = raw, n.rect   # follow Fenn's own changes
             if raw.bottom - raw.top < sc.min_h.get(n.hwnd, 1 << 30):
                 learn_collapsed(sc, n.hwnd, raw.bottom - raw.top)
@@ -503,7 +481,6 @@ def track(wins, now):
     for sc in screens.values():
         if sc.parked and sc.fade is None and sc.movable is False and any(ww.is_visible(h) for h in sc.home):
             sc.fights = [t for t in sc.fights if now - t < FIGHT_WINDOW] + [now]
-            dbg.event("fenn_reshowed", fights=len(sc.fights))  # DEBUG
             if len(sc.fights) >= FIGHTS_TO_BACK_OFF:
                 sc.paused_for = sc.last_under
                 sc.fights.clear()
@@ -527,12 +504,10 @@ def track(wins, now):
             sc.home[h] = ww.Rect(raw.left, raw.top if put_back else raw.top + round(sc.offset),
                                  raw.right, raw.bottom if put_back else raw.bottom + round(sc.offset))
             sc.fights = [t for t in sc.fights if now - t < FIGHT_WINDOW] + [now]
-            dbg.event("fenn_moved_back", hwnd=h, expected=expected, actual=tuple(raw), fights=len(sc.fights))  # DEBUG
             if len(sc.fights) >= FIGHTS_TO_BACK_OFF:
                 print("smart-hider: Fenn keeps moving the notch back; backing off", file=sys.stderr)
                 # Don't cycle (it flickers): wait until this window goes away.
                 sc.paused_for = sc.last_under
-                dbg.event("back_off", under=sc.last_under)  # DEBUG
                 sc.fights.clear()
                 sc.slide(False, now)
             else:
@@ -545,7 +520,6 @@ def track(wins, now):
             if not ww.is_window(h) or (h not in seen and not sc.busy()):
                 sc.home.pop(h, None)
                 sc.shape.pop(h, None)
-                dbg.event("window_gone", hwnd=h, closed=not ww.is_window(h))  # DEBUG
                 if owner.get(h) is sc:
                     del owner[h]
         if not sc.home:
@@ -575,7 +549,6 @@ def quick_reveal(now):
         if sc.hidden:
             _, _, ready = sc.rest(x, y, now, sc.zone(), on_notch_spot(sc, x, y))
             if ready:
-                dbg.event("reveal", how="edge (quick)", pointer=pointer)  # DEBUG
                 sc.revealed_until = now + settings["stay_ms"] / 1000
                 sc.covered_since = None
                 sc.slide(False, now)
@@ -593,8 +566,6 @@ def on_notch_spot(sc, x, y):
     m = sc.monitor
     return (m.left <= x < m.right and m.top <= y < m.bottom and
             ww.contains(ww.Rect(pill.left - margin, pill.top, pill.right + margin, pill.bottom + margin), x, y))
-last_wins = []  # DEBUG
-dbg_state = {"move_errors": 0, "drawn": None, "drawn_at": 0.0}  # DEBUG
 
 
 def tick():
@@ -629,7 +600,6 @@ def tick():
         return
     last_scan = now
     wins = ww.snapshot()
-    last_wins[:] = wins  # DEBUG
     track(wins, now)
     pointer = ww.cursor()
     covering_name = ""
@@ -645,15 +615,7 @@ def tick():
         zone = sc.zone()
         under = window_under(zone, wins)
         sc.last_under = under.hwnd if under is not None else None
-        if sc.last_under != sc.dbg_under:  # DEBUG
-            sc.dbg_under = sc.last_under  # DEBUG
-            if under is not None:  # DEBUG
-                dbg.event("under", hwnd=under.hwnd, exe=under.exe, cls=under.cls, rect=tuple(under.rect),  # DEBUG
-                          zone=tuple(zone))  # DEBUG
-            else:  # DEBUG
-                dbg.event("under_clear")  # DEBUG
         if sc.paused_for is not None and sc.last_under != sc.paused_for:
-            dbg.event("back_off_end")  # DEBUG
             sc.paused_for = None  # that window moved away or another one came: try again
         if under is not None and not covering_name:
             # The title only matters on the page; a title that keeps changing
@@ -695,16 +657,11 @@ def tick():
             elif media_only and in_near:
                 sc.near_since = sc.near_since or now
                 if now - sc.near_since >= near_wait:
-                    dbg.event("tab_reach", pointer=pointer)  # DEBUG
                     sc.tab_reach_until = now + TAB_GRACE
             else:
                 sc.near_since = None
             if inside or edge:
                 sc.revealed_until = now + settings["stay_ms"] / 1000  # lasts a while after you leave it
-            if (sc.revealed_until > now) != sc.dbg_revealed:  # DEBUG
-                sc.dbg_revealed = sc.revealed_until > now  # DEBUG
-                dbg.event("reveal" if sc.dbg_revealed else "reveal_end",  # DEBUG
-                          how="edge" if edge else "inside" if inside else "", pointer=pointer)  # DEBUG
         held = (sc.revealed_until > now or app.page_open or sc.paused_for is not None
                 or (media_hold and sc.tab_reach_until <= now)  # music: keep showing it (not over your tabs)
                 or (sc.expanded() and sc.offset < 1 and not sc.parked))  # Fenn's panel is open
@@ -737,17 +694,6 @@ def tick():
     app.retime(tick, 0 if animating else EDGE_POLL if resting else IDLE)
 
     status["why"] = why_not_hidden(now)
-    if ww.MOVE_ERRORS["count"] != dbg_state["move_errors"]:  # DEBUG
-        dbg_state["move_errors"] = ww.MOVE_ERRORS["count"]  # DEBUG
-        dbg.event("move_error", **ww.MOVE_ERRORS)  # DEBUG
-    if dbg.verbose:  # DEBUG
-        for sc in screens.values():  # DEBUG
-            dbg.event("scan", under=sc.last_under, offset=sc.offset, hidden=sc.hidden,  # DEBUG
-                      rects=[tuple(ww.raw_rect(h) or ()) for h in sc.home], why=status["why"])  # DEBUG
-    if app.page_open and dbg.tab == 1 and now - dbg_state["drawn_at"] >= 0.5:  # DEBUG
-        dbg_state["drawn_at"] = now  # DEBUG
-        if debug_lines() != dbg_state["drawn"]:  # DEBUG
-            draw()  # DEBUG
     seen = ww.describe_fenn(wins)[:6] if not screens else []
     backoff = any(sc.paused_for is not None for sc in screens.values())
     update_status(len(screens), covering_name, sum(sc.hidden for sc in screens.values()), seen, backoff)
@@ -782,28 +728,6 @@ def why_not_hidden(now):
         if sc.anim is not None:
             return "Sliding…"
     return ""
-
-
-def debug_text():
-    now = time.monotonic()
-    lines = [f"smart-hider {VERSION} · started by: {status['parent'] or 'unknown'} · Fenn pids {sorted(ww.FENN_PIDS)}",
-             f"media playing: {playing['now']}  {('error: ' + playing['error']) if playing['error'] else ''}",
-             f"settings: {settings}",
-             f"move errors: {ww.MOVE_ERRORS}"]
-    for i, sc in enumerate(screens.values(), 1):
-        lines.append(f"screen {i}: monitor {tuple(sc.monitor)} scale {sc.scale}")
-        lines.append(f"  zone {tuple(sc.zone())} · under: {sc.last_under} · hidden {sc.hidden} · offset {sc.offset:.0f}"
-                     f" · anim {sc.anim is not None} · still for {now - sc.still_since:.1f}s"
-                     f" · covered for {(now - sc.covered_since) if sc.covered_since else 0:.1f}s"
-                     f" · paused {sc.paused_for} · fights {len(sc.fights)} · movable {sc.movable}"
-                     f" · expanded {sc.expanded()} · parked {sc.parked} · min heights {sc.min_h}"
-                     f" · vis {sc.vis:.2f} · in-place anim {sc.fade is not None} · wiped {sorted(sc.wiped)}")
-        for h, r in sc.home.items():
-            now_r = ww.raw_rect(h)
-            lines.append(f"  window {h}: home {tuple(r)} · now {tuple(now_r) if now_r else None}")
-    if not screens:
-        lines += ["no notch found; Fenn windows seen:"] + status["seen"]
-    return "\n".join(lines)
 
 
 drawn_why = [""]
@@ -852,12 +776,7 @@ def draw():
     else:
         now_text = "Nothing is under the notch."
 
-    tabs = fenn.chips("tab", ["Settings", "Debug"], selected=dbg.tab)  # DEBUG
-    if dbg.tab == 1:  # DEBUG
-        app.page(debug_view(tabs))  # DEBUG
-        return  # DEBUG
     app.page(fenn.column([
-        tabs,  # DEBUG
         fenn.card([
             fenn.row([
                 fenn.icon("eye-slash", size=22, color="accent"),
@@ -928,33 +847,8 @@ def draw():
     ], gap=8, scroll=True))
 
 
-def debug_lines():  # DEBUG
-    """Live state for the debug tab (also the report header)."""  # DEBUG
-    return debug_text().split("\n")  # DEBUG
 
 
-def debug_view(tabs):  # DEBUG
-    """TEMPORARY debug tab. Remove with debug.py."""  # DEBUG
-    lines = debug_lines()  # DEBUG
-    dbg_state["drawn"] = lines  # DEBUG
-    left = max(0, int(dbg.verbose_until - time.monotonic()))  # DEBUG
-    return fenn.column([  # DEBUG
-        tabs,  # DEBUG
-        fenn.text("Temporary: gathers data to improve Smart Hider. Records app names and window types, never titles.",  # DEBUG
-                  size="small", color="dim", wrap=True),  # DEBUG
-        fenn.row([fenn.button("dbg_copy", "Copy report", icon="copy", primary=True),  # DEBUG
-                  fenn.button("dbg_capture", "Capture windows", icon="app-window"),  # DEBUG
-                  fenn.button("dbg_verbose", f"Recording… {left}s" if left else "Record every scan (60 s)",  # DEBUG
-                              icon="record")], gap=6),  # DEBUG
-        fenn.row([fenn.button("dbg_open", "Open log folder", icon="folder-open"),  # DEBUG
-                  fenn.button("dbg_clear", "Clear log", icon="trash")], gap=6),  # DEBUG
-        fenn.card([fenn.text("Live state", size="small", bold=True),  # DEBUG
-                   *[fenn.text(l, size="small", color="dim", mono=True, wrap=True) for l in lines]], gap=2),  # DEBUG
-        fenn.card([fenn.text("Recent events (newest last)", size="small", bold=True),  # DEBUG
-                   *([fenn.text(e, size="small", color="dim", mono=True, wrap=True)  # DEBUG
-                      for e in list(dbg.events)[-12:]] or [fenn.text("None yet.", size="small", color="dim")])],  # DEBUG
-                  gap=2),  # DEBUG
-    ], gap=8, scroll=True)  # DEBUG
 
 
 def diagnostics():
@@ -972,7 +866,6 @@ def diagnostics():
 
 def set_setting(key, value):
     settings[key] = value
-    dbg.event("setting", key=key, value=value)  # DEBUG
     if key == "instant_fallback" and not value:
         for sc in screens.values():
             if sc.parked and sc.movable is False:
@@ -1042,7 +935,6 @@ def _(m):
         playing["now"] = bool(m.get("playing"))
         if playing["now"] and not was:
             peek()  # music started: peek
-    dbg.event("media", **{k: v for k, v in m.items() if k != "type"})  # DEBUG
     draw()
 
 
@@ -1057,44 +949,16 @@ def _(e):
         set_setting("zone_pt", int(e.get("value", DEFAULTS["zone_pt"])))
 
 
-@app.on("tab")  # DEBUG
-def _(e):  # DEBUG
-    dbg.tab = int((e.get("value") or {}).get("index", 0))  # DEBUG
-    draw()  # DEBUG
 
 
-@app.on("dbg_copy")  # DEBUG
-def _(e):  # DEBUG
-    app.copy(dbg.report(debug_lines() + ["", "--- all Fenn windows ---"] + ww.all_fenn_windows()  # DEBUG
-                        + ["", "--- Fenn settings about pinning ---"] + dbg.fenn_pin_settings(),  # DEBUG
-                        dbg.windows_near_top(ww, last_wins, screens.values())))  # DEBUG
-    dbg.event("report_copied")  # DEBUG
 
 
-@app.on("dbg_capture")  # DEBUG
-def _(e):  # DEBUG
-    lines = dbg.windows_near_top(ww, ww.snapshot(), screens.values())  # DEBUG
-    for line in lines:  # DEBUG
-        dbg.event("window", line=line.strip())  # DEBUG
-    app.copy("\n".join(lines))  # DEBUG
-    draw()  # DEBUG
 
 
-@app.on("dbg_verbose")  # DEBUG
-def _(e):  # DEBUG
-    dbg.start_verbose()  # DEBUG
-    draw()  # DEBUG
 
 
-@app.on("dbg_open")  # DEBUG
-def _(e):  # DEBUG
-    app.open(app.data_dir)  # DEBUG
 
 
-@app.on("dbg_clear")  # DEBUG
-def _(e):  # DEBUG
-    dbg.clear()  # DEBUG
-    draw()  # DEBUG
 
 
 @app.on_message("hotkey")

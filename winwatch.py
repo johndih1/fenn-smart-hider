@@ -282,7 +282,7 @@ if IS_WINDOWS:
                 continue
             s = scale_of(w.hwnd)
             mw, mh = mon.right - mon.left, mon.bottom - mon.top
-            width, height = w.rect.right - w.rect.left, w.rect.bottom - w.rect.top
+            height = w.rect.bottom - w.rect.top
             centre = (w.rect.left + w.rect.right) / 2
             near_top = w.rect.top - mon.top <= 48 * s
             centred = abs(centre - (mon.left + mon.right) / 2) <= mw * 0.25
@@ -396,23 +396,6 @@ if IS_WINDOWS:
         p = wintypes.POINT((mon.left + mon.right) // 2, mon.top - 2)
         return bool(user32.MonitorFromPoint(p, 0))  # MONITOR_DEFAULTTONULL
 
-    def all_fenn_windows():
-        """Every top-level Fenn window, visible or not (for the debug report)."""
-        out = []
-
-        def visit(hwnd, _):
-            pid = wintypes.DWORD()
-            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-            if pid.value in FENN_PIDS or exe_name(pid.value) in FENN_EXES:
-                r = raw_rect(hwnd)
-                out.append(f"{hwnd} {_class(hwnd)[:28]:<28} visible={int(bool(user32.IsWindowVisible(hwnd)))}"
-                           f" cloaked={int(_cloaked(hwnd))} ex=0x{exstyle(hwnd):08x}"
-                           f" rect={tuple(r) if r else None}")
-            return True
-
-        user32.EnumWindows(WNDENUMPROC(visit), 0)
-        return out
-
     def describe_fenn(wins):
         """Every Fenn window we can see, for the diagnostics on the page."""
         out = []
@@ -435,8 +418,6 @@ else:  # Not Windows: nothing to watch.
     def describe_fenn(wins):
         return []
 
-    def all_fenn_windows():
-        return []
 
     def snapshot():
         return []

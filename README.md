@@ -64,15 +64,3 @@ windows belong is saved, so even after a crash the next start puts them back.
 
 Fenn's plugin protocol has no "hide the notch" message yet, which is why it
 works from the outside; see the feature request in the repository.
-
-## Debug menu (temporary)
-
-The page has a **Settings | Debug** switch. The Debug tab shows the live
-state, a timeline of what the plugin decided and what Fenn did to its notch,
-and buttons to copy a report, capture the windows near the top of the screen,
-record every scan for 60 seconds, open the log folder and clear the log. It
-records app names and window types, never window titles. The log is
-`debug-log.txt` in the plugin's data folder.
-
-It will be removed in a later version: delete `debug.py` and every line in
-`main.py` marked `# DEBUG`.
