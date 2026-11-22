@@ -5,6 +5,7 @@ On anything other than Windows every function is a harmless stand-in, so the
 plugin still starts (and Fenn's plugin checker can run it).
 """
 
+import os
 import sys
 import time
 from collections import namedtuple
@@ -13,6 +14,10 @@ IS_WINDOWS = sys.platform == "win32"
 
 # Fenn's executable (Nook was its old name).
 FENN_EXES = {"fenn.exe", "nook.exe"}
+
+# Programs that can start the plugin but are never Fenn (dev runs, the checker).
+NOT_FENN = ("python", "py.exe", "pyw.exe", "cmd.exe", "conhost.exe", "openconsole.exe", "powershell.exe",
+            "pwsh.exe", "windowsterminal.exe", "wt.exe", "explorer.exe", "code.exe", "bash.exe", "node.exe")
 
 # Shell windows that are never "a window under the notch".
 SHELL_CLASSES = {
@@ -24,6 +29,28 @@ SHELL_CLASSES = {
 Rect = namedtuple("Rect", "left top right bottom")
 Win = namedtuple("Win", "hwnd pid exe cls rect")
 Notch = namedtuple("Notch", "hwnd rect monitor scale")
+
+# Process ids of Fenn itself. Fenn starts this plugin, so Fenn is our parent
+# (or grandparent, when a Python launcher sits in between). Filled in at start.
+FENN_PIDS = set()
+
+# SetWindowPos failures (e.g. 5 = access denied when Fenn runs as administrator).
+MOVE_ERRORS = {"count": 0, "last": 0}
+
+
+def pick_fenn(chain):
+    """Which ancestor [(pid, exe)], nearest first, is Fenn? None if none is.
+
+    Best: one named like Fenn (or Nook). Otherwise the first that isn't a
+    Python launcher, shell or terminal. Never one of those: run from a
+    terminal, that would make the terminal's windows count as "the notch"."""
+    for pid, exe in chain:
+        if "fenn" in exe or "nook" in exe:
+            return pid
+    for pid, exe in chain:
+        if not exe.startswith(NOT_FENN):
+            return pid
+    return None
 
 
 def intersects(a, b):
@@ -41,6 +68,7 @@ if IS_WINDOWS:
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     dwmapi = ctypes.WinDLL("dwmapi")
+    gdi32 = ctypes.WinDLL("gdi32")
 
     # Real pixels on every monitor, the same units Fenn's window uses.
     try:
@@ -69,6 +97,17 @@ if IS_WINDOWS:
     user32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(MONITORINFO)]
     user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
     user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                    ctypes.c_int, ctypes.c_int, wintypes.UINT]
+    user32.SetWindowRgn.argtypes = [wintypes.HWND, wintypes.HANDLE, wintypes.BOOL]
+    user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
+    user32.SetWindowLongW.restype = ctypes.c_long
+    user32.SetLayeredWindowAttributes.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_ubyte, wintypes.DWORD]
+    gdi32.CreateRectRgn.argtypes = [ctypes.c_int] * 4
+    gdi32.CreateRectRgn.restype = wintypes.HANDLE
+    gdi32.DeleteObject.argtypes = [wintypes.HANDLE]
+    user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
+    user32.MonitorFromPoint.restype = wintypes.HANDLE
     user32.GetForegroundWindow.restype = wintypes.HWND
     user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
     user32.GetAncestor.restype = wintypes.HWND
@@ -78,16 +117,31 @@ if IS_WINDOWS:
     except AttributeError:
         pass
     dwmapi.DwmGetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+    dwmapi.DwmFlush.argtypes = []
     kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     kernel32.OpenProcess.restype = wintypes.HANDLE
     kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
                                                     ctypes.POINTER(wintypes.DWORD)]
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
 
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+                    ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_size_t),
+                    ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+                    ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", ctypes.c_long),
+                    ("dwFlags", wintypes.DWORD), ("szExeFile", ctypes.c_wchar * 260)]
+
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+
     GWL_EXSTYLE = -20
     WS_EX_TRANSPARENT = 0x20
     WS_EX_TOOLWINDOW = 0x80
     WS_EX_NOACTIVATE = 0x08000000
+    WS_EX_LAYERED = 0x00080000
+    LWA_ALPHA = 0x2
     DWMWA_EXTENDED_FRAME_BOUNDS = 9
     DWMWA_CLOAKED = 14
     MONITOR_DEFAULTTONEAREST = 2
@@ -118,6 +172,37 @@ if IS_WINDOWS:
             kernel32.CloseHandle(h)
         _exe_cache[pid] = name
         return name
+
+    def find_fenn():
+        """Walk up from this process to the program that started it: Fenn.
+        Returns [(pid, exe)] of the ancestors, nearest first."""
+        procs = {}
+        snap = kernel32.CreateToolhelp32Snapshot(2, 0)  # TH32CS_SNAPPROCESS
+        if snap and snap != wintypes.HANDLE(-1).value:
+            entry = PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
+            while ok:
+                procs[entry.th32ProcessID] = (entry.th32ParentProcessID, entry.szExeFile.lower())
+                ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
+            kernel32.CloseHandle(snap)
+        chain = []
+        pid = os.getpid()
+        for _ in range(5):
+            parent = procs.get(pid, (0, ""))[0]
+            if not parent or parent not in procs or parent == pid:
+                break
+            chain.append((parent, procs[parent][1]))
+            pid = parent
+        pid = pick_fenn(chain)
+        FENN_PIDS.clear()
+        if pid is not None:
+            FENN_PIDS.add(pid)
+            FENN_EXES.add(dict(chain)[pid])
+        return chain
+
+    def is_fenn(w):
+        return w.pid in FENN_PIDS or w.exe in FENN_EXES
 
     def _rect(r):
         return Rect(r.left, r.top, r.right, r.bottom)
@@ -172,9 +257,10 @@ if IS_WINDOWS:
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
             exe = exe_name(pid.value)
             # Fenn's own windows are tool windows too: keep them, they are the notch.
-            if exe not in FENN_EXES and ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT):
+            fenn_owned = pid.value in FENN_PIDS or exe in FENN_EXES
+            if not fenn_owned and ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT):
                 return True
-            if _cloaked(hwnd):
+            if _cloaked(hwnd):  # invisible (another desktop, or hidden by its app)
                 return True
             r = window_rect(hwnd)
             if r is None or r.right - r.left < 2 or r.bottom - r.top < 2:
@@ -189,7 +275,7 @@ if IS_WINDOWS:
         """Fenn windows sitting at the top centre of a monitor: the notch."""
         out = []
         for w in wins:
-            if w.exe not in FENN_EXES:
+            if not is_fenn(w):
                 continue
             mon = monitor_of(w.hwnd)
             if mon is None:
@@ -200,7 +286,8 @@ if IS_WINDOWS:
             centre = (w.rect.left + w.rect.right) / 2
             near_top = w.rect.top - mon.top <= 48 * s
             centred = abs(centre - (mon.left + mon.right) / 2) <= mw * 0.25
-            if near_top and centred and width <= mw * 0.95 and height <= mh * 0.9:
+            # No width limit: Fenn may use a wide, mostly transparent window.
+            if near_top and centred and height <= mh * 0.9:
                 out.append(Notch(w.hwnd, w.rect, mon, s))
         return out
 
@@ -215,6 +302,11 @@ if IS_WINDOWS:
     def is_window(hwnd):
         return bool(user32.IsWindow(hwnd))
 
+    def window_pid(hwnd):
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return pid.value
+
     def is_visible(hwnd):
         return bool(user32.IsWindowVisible(hwnd))
 
@@ -225,7 +317,126 @@ if IS_WINDOWS:
         # Without taking focus from whatever the user is doing.
         user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
 
+    # Moving instead of hiding: Fenn's window stays "visible", so Fenn doesn't
+    # react to it (hiding made Fenn re-lay-out and fight back).
+    SWP_FLAGS = (0x0001      # NOSIZE
+                 | 0x0004    # NOZORDER
+                 | 0x0010    # NOACTIVATE
+                 | 0x0200    # NOOWNERZORDER
+                 | 0x0400    # NOSENDCHANGING: Fenn isn't asked to veto the move
+                 | 0x4000)   # ASYNCWINDOWPOS: never wait on Fenn's UI thread
+
+    def raw_rect(hwnd):
+        """The rectangle SetWindowPos works with."""
+        r = wintypes.RECT()
+        return _rect(r) if user32.GetWindowRect(hwnd, ctypes.byref(r)) else None
+
+    def move(hwnd, x, y):
+        ok = user32.SetWindowPos(hwnd, None, int(x), int(y), 0, 0, SWP_FLAGS)
+        if not ok:
+            MOVE_ERRORS["count"] += 1
+            MOVE_ERRORS["last"] = ctypes.get_last_error()
+        return bool(ok)
+
+    def show_at(hwnd, r):
+        """Show a hidden window at exactly this rectangle, without focus, so it
+        reappears where it was instead of wherever Windows last had it."""
+        flags = 0x0004 | 0x0010 | 0x0200 | 0x0040  # NOZORDER NOACTIVATE NOOWNERZORDER SHOWWINDOW
+        user32.SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, flags)
+
+    # Animating in place (when Fenn won't let its notch move) ----------------
+
+    def clip(hwnd, width, height):
+        """Show only the top `height` px of the window (a wipe). Fenn's window
+        doesn't move or resize, so Fenn has nothing to react to."""
+        rgn = gdi32.CreateRectRgn(0, 0, int(width), max(0, int(height)))
+        if rgn and not user32.SetWindowRgn(hwnd, rgn, True):
+            gdi32.DeleteObject(rgn)  # the system owns it only if SetWindowRgn worked
+
+    def unclip(hwnd):
+        user32.SetWindowRgn(hwnd, None, True)
+
+    _orig_ex = {}  # hwnd -> extended style before we made it layered
+
+    def exstyle(hwnd):
+        return user32.GetWindowLongW(hwnd, GWL_EXSTYLE) & 0xFFFFFFFF
+
+    def set_alpha(hwnd, alpha):
+        """Fade the whole window. False if it can't be faded this way (it already
+        draws its own transparency), so the caller can wipe it instead."""
+        if hwnd not in _orig_ex:
+            ex = exstyle(hwnd)
+            if ex & WS_EX_LAYERED:
+                return False
+            _orig_ex[hwnd] = ex
+            user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ctypes.c_long(ex | WS_EX_LAYERED).value)
+        user32.SetLayeredWindowAttributes(hwnd, 0, max(0, min(255, int(alpha))), LWA_ALPHA)
+        return True
+
+    def unfade(hwnd):
+        ex = _orig_ex.pop(hwnd, None)
+        if ex is not None:
+            user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ctypes.c_long(ex).value)
+
+    def faded_style(hwnd):
+        """The original style of a window we made layered (saved for crash recovery)."""
+        return _orig_ex.get(hwnd)
+
+    def restore_style(hwnd, ex):
+        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ctypes.c_long(ex).value)
+
+    def vsync():
+        """Wait for the screen's next refresh, so every animation frame lands on
+        one (smooth, evenly spaced, at the monitor's own refresh rate)."""
+        if dwmapi.DwmFlush() != 0:
+            time.sleep(1 / 120)  # composition unavailable: just pace roughly
+
+    def monitor_above(mon):
+        """True if another monitor sits directly above this one."""
+        p = wintypes.POINT((mon.left + mon.right) // 2, mon.top - 2)
+        return bool(user32.MonitorFromPoint(p, 0))  # MONITOR_DEFAULTTONULL
+
+    def all_fenn_windows():
+        """Every top-level Fenn window, visible or not (for the debug report)."""
+        out = []
+
+        def visit(hwnd, _):
+            pid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value in FENN_PIDS or exe_name(pid.value) in FENN_EXES:
+                r = raw_rect(hwnd)
+                out.append(f"{hwnd} {_class(hwnd)[:28]:<28} visible={int(bool(user32.IsWindowVisible(hwnd)))}"
+                           f" cloaked={int(_cloaked(hwnd))} ex=0x{exstyle(hwnd):08x}"
+                           f" rect={tuple(r) if r else None}")
+            return True
+
+        user32.EnumWindows(WNDENUMPROC(visit), 0)
+        return out
+
+    def describe_fenn(wins):
+        """Every Fenn window we can see, for the diagnostics on the page."""
+        out = []
+        for w in wins:
+            if is_fenn(w):
+                mon = monitor_of(w.hwnd)
+                top = w.rect.top - mon.top if mon else w.rect.top
+                out.append(f"{w.cls or '?'}  {w.rect.right - w.rect.left}×{w.rect.bottom - w.rect.top}"
+                           f"  {top}px from top  ({w.exe})")
+        return out
+
 else:  # Not Windows: nothing to watch.
+
+    def find_fenn():
+        return []
+
+    def is_fenn(w):
+        return w.pid in FENN_PIDS or w.exe in FENN_EXES
+
+    def describe_fenn(wins):
+        return []
+
+    def all_fenn_windows():
+        return []
 
     def snapshot():
         return []
@@ -248,6 +459,9 @@ else:  # Not Windows: nothing to watch.
     def is_window(hwnd):
         return False
 
+    def window_pid(hwnd):
+        return 0
+
     def is_visible(hwnd):
         return False
 
@@ -256,6 +470,39 @@ else:  # Not Windows: nothing to watch.
 
     def show(hwnd):
         pass
+
+    def raw_rect(hwnd):
+        return None
+
+    def move(hwnd, x, y):
+        pass
+
+    def show_at(hwnd, r):
+        pass
+
+    def clip(hwnd, width, height):
+        pass
+
+    def unclip(hwnd):
+        pass
+
+    def set_alpha(hwnd, alpha):
+        return False
+
+    def unfade(hwnd):
+        pass
+
+    def faded_style(hwnd):
+        return None
+
+    def restore_style(hwnd, ex):
+        pass
+
+    def vsync():
+        pass  # nothing animates off Windows
+
+    def monitor_above(mon):
+        return False
 
 
 def is_shell(w):
