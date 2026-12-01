@@ -1,4 +1,4 @@
-# Smart Hider for Fenn — 1.14.0
+# Smart Hider for Fenn — 1.14.1
 
 Automatically hides Fenn's notch when an app overlaps its spot, keeping browser
 tabs and title bars accessible. Rest your pointer at the top edge above the
@@ -6,7 +6,7 @@ notch to reveal it. It stays visible while you use it.
 
 ## Install
 
-Download **Smart-Hider-1.14.0.zip** and drop it onto Fenn to install or update.
+Download **Smart-Hider-1.14.1.zip** and drop it onto Fenn to install or update.
 The plugin ID remains `smart-hider`, so existing settings are retained. Settings
 from experimental slide builds automatically use Wipe instead.
 
@@ -15,12 +15,14 @@ Shortcut: **Ctrl+Alt+Shift+H** toggles smart hiding.
 
 ## What's new
 
+- Removed the private debug menu, report capture/copy controls, and detailed
+  diagnostic panel from the public build.
+
 - Wipe is the default. Experimental window movement and frozen visual slides
   have been removed from the available animation modes.
 - Separate controls for hide and reveal duration (100–2000 ms). Longer is slower.
 - Hide after remains a separate delay before the transition starts.
-- Existing media peeking, pointer reveal, multi-monitor detection and the debug
-  menu are retained.
+- Existing media peeking, pointer reveal, multi-monitor detection are retained.
 
 ## Settings
 
@@ -53,8 +55,7 @@ can restore positions or unfreeze windows left by older experimental versions.
 Disabling the plugin, changing animation or normal shutdown restores visibility.
 
 No network calls are made by the plugin. A Windows PowerShell helper checks
-media playback; it stops with the plugin. Debug reports include application and
-window information, so review a report before sharing it publicly.
+media playback; it stops with the plugin. The public build does not expose the private debug tools.
 
 ## Validation
 

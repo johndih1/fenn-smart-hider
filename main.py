@@ -1,7 +1,7 @@
 """Smart Hider for Fenn: hide the notch while an app window overlaps it.
 
 Public release uses in-place clipping or fading, without moving Fenn's windows.
-Pointer reveal, media peeking, adjustable durations and debug reports remain.
+Pointer reveal, media peeking and adjustable durations remain.
 """
 
 import sys
@@ -64,10 +64,6 @@ def clean_settings(raw):
 settings = clean_settings(app.load("settings", {}))
 
 status = {"notches": 0, "covering": "", "hidden": 0, "seen": [], "parent": "", "backoff": False, "why": ""}
-debug_open = False
-debug_windows = []
-debug_capture_at = None
-debug_saved_report = ""
 
 IDLE = 0.2                # tick rate otherwise
 NOTCH_WIDTH_PT = 420      # assumed notch width when Fenn's window is much wider
@@ -564,8 +560,6 @@ def tick():
         return
     last_scan = now
     wins = ww.snapshot()
-    global debug_windows
-    debug_windows = ww.describe_fenn(wins)
     track(wins, now)
     pointer = ww.cursor()
     covering_name = ""
@@ -801,10 +795,6 @@ def draw():
         *([fenn.row([fenn.icon("info", size=16, color="orange"),
                      fenn.text(status["why"], size="small", color="orange", wrap=True)], align="center", gap=6)]
           if status["why"] and on else []),
-        fenn.row([fenn.button("debug_toggle", "Hide debug menu" if debug_open else "Debug menu",
-                              icon="bug" if not debug_open else "caret-up")], align="center"),
-        *debug_panel(),
-        *diagnostics(),
     ], gap=8, scroll=True))
 
 
@@ -812,93 +802,7 @@ def draw():
 
 
 
-def diagnostics():
-    """Shown only while the notch isn't found: what Fenn windows we can see."""
-    if status["notches"] or status["hidden"] or sys.platform != "win32":
-        return []
-    rows = [fenn.text("Fenn windows I can see (send this to the developer):", size="small", bold=True)]
-    if not status["seen"]:
-        rows.append(fenn.text("None. Open the notch once, then look again.", size="small", color="dim"))
-    rows += [fenn.text(line, size="small", color="dim", mono=True) for line in status["seen"]]
-    return [fenn.card(rows, gap=2)]
-
-
-def debug_report():
-    """A concise, privacy-conscious snapshot useful for troubleshooting."""
-    pointer = ww.cursor() if sys.platform == "win32" else None
-    lines = ["Smart Hider 1.14.0 debug report", f"Platform: {sys.platform}",
-             f"Parent: {status['parent'] or 'unknown'}", f"Notch screens: {status['notches']}",
-             f"Smart hiding: {'on' if settings['enabled'] else 'off'}",
-             f"Window under notch: {status['covering'] or 'none'}",
-             f"Hidden screens: {status['hidden']}", f"Reason kept visible: {status['why'] or 'none'}",
-             f"Pointer: {pointer if pointer is not None else 'unavailable'}",
-             f"Move errors: {ww.MOVE_ERRORS['count']} (last {ww.MOVE_ERRORS['last']})",
-             "Fenn windows:"]
-    lines.extend("  " + row for row in (debug_windows or status['seen'] or ["none found"]))
-    now = time.monotonic()
-    lines.append(f"Settings page open: {app.page_open}")
-    lines.append(f"Media playing: {playing['now']}; peek remaining: {max(0, playing['peek_until'] - now):.2f}s")
-    for sc in screens.values():
-        lines.append(f"Screen {sc.monitor}: expanded={sc.expanded()}, movable={sc.movable}, "
-                     f"parked={sc.parked}, hidden={sc.hidden}, offset={sc.offset:.1f}, "
-                     f"reveal remaining={max(0, sc.revealed_until-now):.2f}s, paused_for={sc.paused_for}")
-        lines.append("  Hiding backend: in-place (no window movement)")
-        for h, r in sc.home.items():
-            lines.append(f"  Tracked hwnd={h}, home={r}, collapsed_height={sc.min_h.get(h)}, "
-                         f"current={ww.raw_rect(h)}")
-    lines.append("Current visible Fenn windows:")
-    for w in ww.snapshot():
-        if ww.is_fenn(w):
-            lines.append(f"  hwnd={w.hwnd}, class={w.cls}, rect={w.rect}")
-    lines.append("Settings: " + ", ".join(f"{k}={v}" for k, v in sorted(settings.items())))
-    return "\n".join(lines)
-
-
-def debug_panel():
-    if not debug_open:
-        return []
-    report = debug_saved_report or debug_report()
-    return [fenn.card([
-        fenn.text("Troubleshooting", bold=True),
-        fenn.text(report, size="small", color="dim", mono=True, wrap=True),
-        fenn.text("Capture closes this page, waits 15 seconds, then saves and copies the report. Move your pointer into your browser.", size="small", wrap=True),
-        fenn.button("debug_capture", "Capture with panel closed", icon="timer"),
-        fenn.button("debug_copy", "Copy captured report" if debug_saved_report else "Copy report", icon="copy"),
-    ], gap=6)]
-
-
 # Events ----------------------------------------------------------------------
-
-@app.on("debug_toggle")
-def _(e):
-    global debug_open
-    debug_open = not debug_open
-    draw()
-
-
-@app.on("debug_copy")
-def _(e):
-    app.copy(debug_saved_report or debug_report())
-
-
-@app.on("debug_capture")
-def _(e):
-    global debug_capture_at
-    debug_capture_at = time.monotonic() + 15
-    app.close_page()
-
-
-@app.every(0.25)
-def capture_debug():
-    global debug_capture_at, debug_saved_report
-    if debug_capture_at is None or time.monotonic() < debug_capture_at:
-        return
-    debug_capture_at = None
-    debug_saved_report = debug_report()
-    app.save("debug-report", debug_saved_report)
-    app.copy(debug_saved_report)
-    draw()
-
 
 def set_setting(key, value):
     if key == "animation":
