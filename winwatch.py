@@ -346,14 +346,28 @@ if IS_WINDOWS:
 
     # Animating in place (when Fenn won't let its notch move) ----------------
 
+    _clip_sizes = {}  # skip duplicate pixel regions during eased animation
+
     def clip(hwnd, width, height):
         """Show only the top `height` px of the window (a wipe). Fenn's window
         doesn't move or resize, so Fenn has nothing to react to."""
-        rgn = gdi32.CreateRectRgn(0, 0, int(width), max(0, int(height)))
-        if rgn and not user32.SetWindowRgn(hwnd, rgn, True):
-            gdi32.DeleteObject(rgn)  # the system owns it only if SetWindowRgn worked
+        size = (int(width), max(0, int(height)))
+        if _clip_sizes.get(hwnd) == size:
+            return True
+        rgn = gdi32.CreateRectRgn(0, 0, *size)
+        if not rgn:
+            return False
+        # Let DWM compose the changed region without asking Fenn to repaint
+        # both large transparent windows synchronously on every frame.
+        if user32.SetWindowRgn(hwnd, rgn, False):
+            _clip_sizes[hwnd] = size
+            return True
+        else:
+            gdi32.DeleteObject(rgn)  # ownership transfers only on success
+            return False
 
     def unclip(hwnd):
+        _clip_sizes.pop(hwnd, None)
         user32.SetWindowRgn(hwnd, None, True)
 
     _orig_ex = {}  # hwnd -> extended style before we made it layered

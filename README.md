@@ -1,66 +1,66 @@
-# Smart Hider for Fenn
+# Smart Hider for Fenn — 1.14.0
 
-Hides Fenn's notch while an app window is under it, so it never covers a title
-bar, browser tabs or a maximized app. Rest the pointer at the top edge above
-the notch and it comes back; it stays while you use it. A quick reach for your
-browser tabs doesn't bring it back. When music starts or the song changes,
-the notch peeks out for a few seconds so you can see what's playing, then
-hides as usual. Your mouse on the notch always keeps it. To bring it back when
-it's hidden, rest at the top edge or on the notch's spot (with a monitor
-above, resting just across the border counts too).
+Automatically hides Fenn's notch when an app overlaps its spot, keeping browser
+tabs and title bars accessible. Rest your pointer at the top edge above the
+notch to reveal it. It stays visible while you use it.
 
-- **Runtime:** Python 3.8+ (Fenn downloads its own copy if you don't have one).
-  No packages; Windows APIs are called through `ctypes`.
-- **Sends nothing anywhere.** No network, no files outside its data folder.
-- **Music check:** a small PowerShell helper (built into Windows) asks Windows
-  once a second whether any app is playing media and whether the song changed
-  (as a code made from the title and artist; titles are never stored or logged),
-  and quits with the plugin.
-- **Shortcut:** Ctrl+Alt+Shift+H turns smart hiding on/off.
+## Install
 
-## Settings (click the tile)
+Download **Smart-Hider-1.14.0.zip** and drop it onto Fenn to install or update.
+The plugin ID remains `smart-hider`, so existing settings are retained. Settings
+from experimental slide builds automatically use Wipe instead.
 
-| Setting | Default | What it does |
+Requires Windows and Python 3.8+. No third-party Python packages are needed.
+Shortcut: **Ctrl+Alt+Shift+H** toggles smart hiding.
+
+## What's new
+
+- Wipe is the default. Experimental window movement and frozen visual slides
+  have been removed from the available animation modes.
+- Separate controls for hide and reveal duration (100–2000 ms). Longer is slower.
+- Hide after remains a separate delay before the transition starts.
+- Existing media peeking, pointer reveal, multi-monitor detection and the debug
+  menu are retained.
+
+## Settings
+
+| Setting | Default | Purpose |
 |---|---|---|
-| Hide the notch when a window is under it | on | The main switch |
-| Peek when the song changes | on | Shows the notch when music starts or the song changes (Windows' media info: Spotify, browsers, Media Player…) |
-| Peek for | 5 s | How long it peeks |
-| Bring it back by resting the pointer at the top edge | on | Reveal by holding the pointer at the top, over the notch |
-| Stay after use | 2.5 s | After you've called up or used the notch, it stays this long once the pointer leaves |
-| Move-away sensitivity | Low | While peeking: Low waits 0.6 s near the notch before making room, High moves at once |
-| Pop-up delay | 150 ms | How long to hold the pointer at the top before the notch pops up (0 = instant). While the pointer is near the top it's checked 20 times a second, so the delay is all you wait |
-| Only the window in front counts | off | Ignore windows behind the active one |
-| Hide after | 250 ms | How long a window must be under the notch first (stops flicker while dragging) |
-| Notch width | 300 pt | How wide the notch itself is (with music, how near counts as "coming near") |
-| Watch depth | 44 pt | How far down from the top edge counts as "under the notch" |
-| Hide in place | on | If Fenn won't let its notch slide away: hide it where it is |
-| Animation | Wipe | Wipe (retracts upward), Fade, or None |
+| Smart hiding | On | Hide when an app overlaps the notch |
+| Animation | Wipe | Wipe, Smooth, Fade or None |
+| Hide animation duration | 550 ms | Duration of hiding |
+| Reveal animation duration | 320 ms | Duration of revealing |
+| Hide after | 250 ms | Wait before starting to hide |
+| Pop-up delay | 150 ms | Rest at the edge this long to reveal |
+| Stay after use | 2.5 s | Keep showing after using the notch |
+| Peek when the song changes | On | Briefly show media when a song changes |
+| Peek for | 5 s | Duration of media peeking |
+| Move-away sensitivity | Low | How quickly media peeking yields near browser tabs |
+| Only the window in front counts | Off | Limit overlap detection to the active window |
+| Notch width | 300 pt | Width used for pointer detection |
+| Watch depth | 44 pt | Depth used for overlap detection |
 
-## How it works
+Your saved values take precedence over these defaults.
 
-About 5 times a second it lists the windows on screen (one `EnumWindows`
-call), finds Fenn's notch (the windows of the Fenn process that started this
-plugin, at the top centre of each monitor), and checks whether any app window
-reaches into the strip the notch covers. Desktop, taskbar, tool and invisible
-(cloaked) windows don't count.
+## Behavior and limits
 
-To hide, it **slides Fenn's notch up off the screen** with an eased animation
-(60 fps while moving, idle otherwise) and slides it back down. It moves the
-window rather than hiding it: hiding made Fenn re-lay-out and show it again.
-Before the first slide it nudges the notch 2 px to check Fenn lets it move.
-Some Fenn versions hold the notch's content window in place; sliding would then
-move only the glass behind it (the notch turns see-through), so the plugin
-doesn't slide: it hides the notch **in place** instead, with a wipe (the notch
-retracts upward, done by clipping Fenn's windows, which never move or resize)
-or a fade, and brings it back at exactly the same spot. Every animation frame waits
-for the screen's next refresh (`DwmFlush`), so it runs at your monitor's
-refresh rate with evenly spaced frames, on gentle ease curves.
+Animations hide the notch in place using clipping or opacity. They do not move
+Fenn's live icons and text upward. Fade falls back to clipping if Windows cannot
+apply opacity. Fenn's native slide animation is not invoked.
 
-If Fenn pulls the notch back, the plugin stops trying until that window moves
-away, so the notch never flickers.
+Normal visibility changes do not move or resize Fenn's windows. Startup recovery
+can restore positions or unfreeze windows left by older experimental versions.
+Disabling the plugin, changing animation or normal shutdown restores visibility.
 
-Safety: turning it off, quitting or updating puts the notch back. Where moved
-windows belong is saved, so even after a crash the next start puts them back.
+No network calls are made by the plugin. A Windows PowerShell helper checks
+media playback; it stops with the plugin. Debug reports include application and
+window information, so review a report before sharing it publicly.
 
-Fenn's plugin protocol has no "hide the notch" message yet, which is why it
-works from the outside; see the feature request in the repository.
+## Validation
+
+Python compilation and five regression tests passed on Linux with mocked Windows
+APIs. Tests cover settings migration, hiding/revealing without window movement,
+animation reversal, cleanup, and migration from older fallback preferences.
+This release has not been visually verified in Fenn on Windows.
+
+Run tests with `python -m unittest discover -s tests -v`.

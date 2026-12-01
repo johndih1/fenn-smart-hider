@@ -1,17 +1,7 @@
-"""Smart Hider for Fenn: tucks the notch away while an app window is under it.
+"""Smart Hider for Fenn: hide the notch while an app window overlaps it.
 
-About 5 times a second it looks at the windows on screen (one EnumWindows
-call). When an app window reaches into the notch's spot at the top of the
-screen, the notch slides up off the screen with an eased animation, and slides
-back down when the window moves away or when you push the pointer against the
-top edge.
-
-It moves Fenn's window instead of hiding it: hiding made Fenn re-lay-out its
-window and show it again (the jumping). Moving keeps Fenn's window "visible",
-so Fenn has nothing to react to. If Fenn still pulls the notch back, the
-plugin leaves it alone until that window moves away, instead of fighting.
-
-Nothing is sent to Fenn unless something on the tile or page changed.
+Public release uses in-place clipping or fading, without moving Fenn's windows.
+Pointer reveal, media peeking, adjustable durations and debug reports remain.
 """
 
 import sys
@@ -20,6 +10,7 @@ import time
 import fenn
 import media
 import winwatch as ww
+import recovery
 
 app = fenn.Plugin()
 
@@ -34,11 +25,13 @@ DEFAULTS = {
     "zone_pt": 44,        # how far down from the top edge counts as "under the notch"
     "notch_width_pt": 300,  # width of the notch itself (for "on the notch" vs "near it")
     "instant_fallback": True,   # if Fenn won't let its notch move: hide it in place instead
-    "animation": "wipe",        # in-place animation: wipe (retract upward), fade or none
+    "animation": "wipe",        # hide in place without fighting Fenn placement
+    "hide_anim_ms": 550,        # animation duration, separate from the delay before hiding
+    "show_anim_ms": 320,
     "stay_ms": 2500,            # after you've used or called up the notch, it stays this long
     "nearness": "low",          # with music: how readily it moves away when the pointer comes near
 }
-ANIMATIONS = ["wipe", "fade", "none"]
+ANIMATIONS = ["wipe", "smooth", "fade", "none"]
 NEARNESS_LEVELS = ["low", "medium", "high"]
 # nearness -> (how near counts, in pt around the notch; how long the pointer must stay near, s)
 NEARNESS = {"low": (50, 0.6), "medium": (70, 0.3), "high": (90, 0.0)}
@@ -63,15 +56,19 @@ def clean_settings(raw):
     out["notch_width_pt"] = min(max(out["notch_width_pt"], 120), 800)
     out["stay_ms"] = min(max(out["stay_ms"], 500), 5000)
     out["peek_ms"] = min(max(out["peek_ms"], 2000), 15000)
+    for key in ("hide_anim_ms", "show_anim_ms"):
+        out[key] = min(max(out[key], 100), 2000)
     return out
 
 
 settings = clean_settings(app.load("settings", {}))
 
 status = {"notches": 0, "covering": "", "hidden": 0, "seen": [], "parent": "", "backoff": False, "why": ""}
+debug_open = False
+debug_windows = []
+debug_capture_at = None
+debug_saved_report = ""
 
-HIDE_SECONDS = 0.30       # hiding animation
-SHOW_SECONDS = 0.36       # showing animation
 IDLE = 0.2                # tick rate otherwise
 NOTCH_WIDTH_PT = 420      # assumed notch width when Fenn's window is much wider
 FIGHTS_TO_BACK_OFF = 2    # Fenn moved it back this many times within FIGHT_WINDOW s:
@@ -103,7 +100,10 @@ def peek():
 # restarts: needed to tell an open or pinned panel apart from the closed notch
 # even when the plugin starts while the panel is open (installing or updating
 # it by dropping the zip on the open notch does exactly that).
-collapsed = app.load("collapsed", {}) or {}
+# Relearn after Fenn changed its window geometry. Legacy measurements can
+# falsely classify a closed notch as pinned (288px remembered vs 576px now).
+COLLAPSED_STORE = "collapsed-v2"
+collapsed = app.load(COLLAPSED_STORE, {}) or {}
 
 
 def screen_key(sc):
@@ -121,7 +121,7 @@ def learn_collapsed(sc, h, height):
         sc.min_h[h] = height
     if not isinstance(known, (int, float)) or height < known:
         collapsed[key] = height
-        app.save("collapsed", collapsed)
+        app.save(COLLAPSED_STORE, collapsed)
 
 
 def cubic_bezier(x1, y1, x2, y2):
@@ -151,6 +151,12 @@ ease_out = cubic_bezier(0.25, 0.1, 0.25, 1.0)    # showing
 ease_in_out = cubic_bezier(0.42, 0.0, 0.58, 1.0)  # hiding
 
 
+def animation_timing(mode, hidden):
+    """Return duration and easing for movement or in-place animation."""
+    duration = settings["hide_anim_ms" if hidden else "show_anim_ms"] / 1000.0
+    return duration, ease_in_out if hidden else ease_out
+
+
 class Screen:
     """Fenn's notch window(s) on one monitor, moved together."""
 
@@ -168,10 +174,12 @@ class Screen:
         self.last_under = None
         self.parked = False      # hidden with ShowWindow (monitor above, or instant fallback)
         self.min_h = {}          # hwnd -> smallest height seen (Fenn's collapsed notch)
-        self.movable = None      # does Fenn let its notch move? None = not tested yet
+        self.movable = False     # public release always hides in place
         self.probe_at = None     # when the test nudge was made
         self.vis = 1.0           # in-place animation: 1 = fully shown, 0 = gone
         self.fade = None         # (from, to, start, seconds, easing, mode) while animating in place
+        self.window_error = ""
+        self.move_resets = 0
         self.wiped = set()       # windows that fade can't handle, wiped instead
         self.edge_since = None   # pointer resting at the top edge since...
         self.edge_anchor = None  # ...around this point
@@ -182,7 +190,7 @@ class Screen:
         self.still_since = time.monotonic()  # Fenn's window(s) last changed
 
     def hide_offset(self):
-        bottom = max(r.bottom for r in self.home.values())
+        bottom = max(r.top + self.wipe_height(h) for h, r in self.home.items())
         return bottom - self.monitor.top + 6
 
     def overlay(self, r):
@@ -235,23 +243,6 @@ class Screen:
                 return True
         return False
 
-    def start_probe(self, now):
-        """Nudge the notch 2 px to see whether Fenn lets it move."""
-        for h, r in self.home.items():
-            ww.move(h, r.left, r.top - PROBE_PX)
-        self.probe_at = now
-
-    def finish_probe(self):
-        results = {}
-        for h, r in self.home.items():
-            raw = ww.raw_rect(h)
-            results[h] = raw is not None and abs(raw.top - (r.top - PROBE_PX)) <= 1
-            ww.move(h, r.left, r.top)  # put it back
-        self.movable = all(results.values()) if results else None
-        self.probe_at = None
-        if self.movable is False:
-            print("smart-hider: Fenn holds its notch in place; sliding is not possible", file=sys.stderr)
-
     def zone(self):
         """The strip at the top of the screen the notch covers."""
         pill = min(self.shape.values(), key=lambda r: (r.right - r.left) * (r.bottom - r.top))
@@ -268,41 +259,13 @@ class Screen:
             ww.move(h, r.left, r.top - round(self.offset))
 
     def slide(self, hidden, now):
-        if hidden == self.hidden:
-            return  # already there, or already sliding there
-        if self.movable is False:
+        """Change visibility in place; never probe or move the host windows."""
+        if hidden != self.hidden:
             self.toggle_instant(hidden)
-            return
-        self.hidden = hidden
-        target = self.hide_offset() if hidden else 0.0
-        if self.parked and not hidden:
-            for h in self.home:
-                ww.show(h)
-            self.parked = False
-        seconds, easing = (HIDE_SECONDS, ease_in_out) if hidden else (SHOW_SECONDS, ease_out)
-        self.anim = (self.offset, target, now, seconds, easing)
-        save_moved()
 
     def step(self, now):
-        """Advance the animation. Returns True while it runs."""
-        if self.anim is None:
-            return False
-        start_off, target, t0, seconds, easing = self.anim
-        p = min(1.0, (now - t0) / seconds)
-        self.offset = start_off + (target - start_off) * easing(p)
-        self.place()
-        if p < 1.0:
-            return True
-        self.anim = None
-        if self.hidden and ww.monitor_above(self.monitor):
-            # Sliding up would show it on the monitor above: hide it there.
-            for h in self.home:
-                ww.hide(h)
-            self.parked = True
-        save_moved()
+        # Compatibility with the frame loop; all transitions use step_fade.
         return False
-
-    # In place: when Fenn won't let its notch move, hide it where it is.
 
     def wipe_height(self, h):
         """How much of a window to show at full visibility while wiping. In
@@ -329,8 +292,6 @@ class Screen:
         """Fallback when Fenn won't let its notch move: hide/show it in place,
         animated (wipe or fade), or at once with animation "none". It comes back
         at exactly its old rectangle so it doesn't jump."""
-        if hidden and not settings["instant_fallback"]:
-            return
         mode = settings["animation"]
         self.hidden = hidden
         if mode == "none":
@@ -353,7 +314,7 @@ class Screen:
             for h, r in self.home.items():
                 ww.show_at(h, r)
             self.parked = False
-        seconds, easing = (HIDE_SECONDS, ease_in_out) if hidden else (SHOW_SECONDS, ease_out)
+        seconds, easing = animation_timing(mode, hidden)
         self.fade = (self.vis, 0.0 if hidden else 1.0, now, seconds, easing, mode)
         save_moved()
 
@@ -391,7 +352,8 @@ class Screen:
         self.clear_effects()
         self.vis, self.fade = 1.0, None
         self.offset, self.anim, self.hidden, self.probe_at = 0.0, None, False, None
-        self.place()
+        # Recovery for older builds runs once at startup; normal cleanup only
+        # restores visibility and leaves Fenn's own window placement alone.
 
 
 screens = {}   # monitor Rect -> Screen
@@ -401,7 +363,7 @@ owner = {}     # hwnd -> the one Screen that moves it
 def save_moved():
     """Remember where moved notches belong, so a crash never strands them.
     The process id is kept too: a window handle can be reused by another app."""
-    moved = {str(h): [r.left, r.top, ww.window_pid(h), sc.parked, ww.faded_style(h)]
+    moved = {str(h): [r.left, r.top, ww.window_pid(h), sc.parked, ww.faded_style(h), False]
              for sc in screens.values() if sc.offset or sc.hidden or sc.vis < 1 for h, r in sc.home.items()}
     app.save("moved", moved)
 
@@ -409,11 +371,13 @@ def save_moved():
 def restore_after_crash():
     for h, entry in (app.load("moved", {}) or {}).items():
         try:
-            h, (left, top, pid, parked, style) = int(h), (list(entry) + [None])[:5]
+            h, (left, top, pid, parked, style, frozen) = int(h), (list(entry) + [None, None])[:6]
         except (TypeError, ValueError):
             continue  # an old or damaged record
         # Only if it is still the same program's window.
         if ww.is_window(h) and pid and ww.window_pid(h) == pid:
+            if frozen:
+                recovery.unfreeze(h)
             ww.unclip(h)  # undo a wipe that was cut short
             if style is not None:
                 ww.restore_style(h, style)  # undo a fade
@@ -466,7 +430,7 @@ def track(wins, now):
             sc.home[n.hwnd], sc.shape[n.hwnd] = raw, n.rect
             sc.still_since = now
             learn_collapsed(sc, n.hwnd, raw.bottom - raw.top)
-            sc.movable = None  # a new window (e.g. Fenn restarted): test again
+            sc.movable = False  # always use in-place visibility
             if sc.offset:
                 sc.place()
         elif not sc.busy():
@@ -600,13 +564,11 @@ def tick():
         return
     last_scan = now
     wins = ww.snapshot()
+    global debug_windows
+    debug_windows = ww.describe_fenn(wins)
     track(wins, now)
     pointer = ww.cursor()
     covering_name = ""
-    for sc in screens.values():
-        if sc.probe_at is not None and now - sc.probe_at >= PROBE_WAIT:
-            sc.finish_probe()
-
     for sc in screens.values():
         if not settings["enabled"]:
             sc.covered_since = None
@@ -673,11 +635,8 @@ def tick():
             since = sc.covered_since = sc.covered_since or now
             settled = now - sc.still_since >= SETTLE or now - since >= SETTLE_MAX
             reaching_tabs = sc.tab_reach_until > now  # get out of the way at once
-            if (now - since >= settings["delay_ms"] / 1000 or reaching_tabs) and settled and sc.probe_at is None:
-                if sc.movable is None:
-                    sc.start_probe(now)  # first time: check Fenn lets it move
-                else:
-                    sc.slide(True, now)
+            if (now - since >= settings["delay_ms"] / 1000 or reaching_tabs) and settled:
+                sc.slide(True, now)
 
     animating = any([sc.step(now) or sc.step_fade(now) for sc in screens.values()])
     if animating:
@@ -704,13 +663,6 @@ def why_not_hidden(now):
     for sc in screens.values():
         if sc.last_under is None or sc.offset >= sc.hide_offset() - 1 or sc.parked or sc.fade is not None:
             continue
-        if sc.movable is False and not settings["instant_fallback"]:
-            return ("Fenn holds its notch in place, so it can't slide away. "
-                    "Turn on \u201cHide in place\u201d above.")
-        if sc.probe_at is not None:
-            return "Checking whether Fenn lets its notch move…"
-        if ww.MOVE_ERRORS["count"]:
-            return f"Windows refused to move Fenn's notch (error {ww.MOVE_ERRORS['last']})."
         if sc.paused_for is not None:
             return "Fenn moved the notch back, so it's left alone until this window moves."
         if (settings["keep_for_media"] and playing["now"] and now < playing["peek_until"]
@@ -819,13 +771,19 @@ def draw():
                       fenn.text(f"{settings['reveal_ms']} ms", size="small", color="dim")], align="center"),
             fenn.row([fenn.text("Only the window in front counts"), fenn.spacer(),
                       fenn.toggle("active_only", settings["active_only"])], align="center"),
-            fenn.row([fenn.column([fenn.text("Hide in place"),
-                                   fenn.text("When Fenn won't let its notch slide away.", size="small", color="dim")],
-                                  gap=0),
-                      fenn.spacer(), fenn.toggle("instant_fallback", settings["instant_fallback"])], align="center"),
             fenn.row([fenn.text("Animation"), fenn.spacer(),
-                      fenn.chips("animation", ["Wipe", "Fade", "None"], selected=ANIMATIONS.index(settings["animation"]))],
+                      fenn.chips("animation", ["Wipe", "Smooth", "Fade", "None"], selected=ANIMATIONS.index(settings["animation"]))],
                      align="center"),
+            fenn.row([fenn.column([fenn.text("Hide animation duration"),
+                                   fenn.text("Longer = slower.", size="small", color="dim")], gap=0),
+                      fenn.spacer(),
+                      fenn.slider("hide_anim_ms", settings["hide_anim_ms"], min=100, max=2000, step=50, width=220),
+                      fenn.text(f"{settings['hide_anim_ms']} ms", size="small", color="dim")], align="center"),
+            fenn.row([fenn.column([fenn.text("Reveal animation duration"),
+                                   fenn.text("Longer = slower.", size="small", color="dim")], gap=0),
+                      fenn.spacer(),
+                      fenn.slider("show_anim_ms", settings["show_anim_ms"], min=100, max=2000, step=50, width=220),
+                      fenn.text(f"{settings['show_anim_ms']} ms", size="small", color="dim")], align="center"),
             fenn.row([fenn.text("Hide after"), fenn.spacer(),
                       fenn.slider("delay_ms", settings["delay_ms"], min=0, max=1500, step=50, width=220),
                       fenn.text(f"{settings['delay_ms']} ms", size="small", color="dim")], align="center"),
@@ -843,6 +801,9 @@ def draw():
         *([fenn.row([fenn.icon("info", size=16, color="orange"),
                      fenn.text(status["why"], size="small", color="orange", wrap=True)], align="center", gap=6)]
           if status["why"] and on else []),
+        fenn.row([fenn.button("debug_toggle", "Hide debug menu" if debug_open else "Debug menu",
+                              icon="bug" if not debug_open else "caret-up")], align="center"),
+        *debug_panel(),
         *diagnostics(),
     ], gap=8, scroll=True))
 
@@ -862,9 +823,90 @@ def diagnostics():
     return [fenn.card(rows, gap=2)]
 
 
+def debug_report():
+    """A concise, privacy-conscious snapshot useful for troubleshooting."""
+    pointer = ww.cursor() if sys.platform == "win32" else None
+    lines = ["Smart Hider 1.14.0 debug report", f"Platform: {sys.platform}",
+             f"Parent: {status['parent'] or 'unknown'}", f"Notch screens: {status['notches']}",
+             f"Smart hiding: {'on' if settings['enabled'] else 'off'}",
+             f"Window under notch: {status['covering'] or 'none'}",
+             f"Hidden screens: {status['hidden']}", f"Reason kept visible: {status['why'] or 'none'}",
+             f"Pointer: {pointer if pointer is not None else 'unavailable'}",
+             f"Move errors: {ww.MOVE_ERRORS['count']} (last {ww.MOVE_ERRORS['last']})",
+             "Fenn windows:"]
+    lines.extend("  " + row for row in (debug_windows or status['seen'] or ["none found"]))
+    now = time.monotonic()
+    lines.append(f"Settings page open: {app.page_open}")
+    lines.append(f"Media playing: {playing['now']}; peek remaining: {max(0, playing['peek_until'] - now):.2f}s")
+    for sc in screens.values():
+        lines.append(f"Screen {sc.monitor}: expanded={sc.expanded()}, movable={sc.movable}, "
+                     f"parked={sc.parked}, hidden={sc.hidden}, offset={sc.offset:.1f}, "
+                     f"reveal remaining={max(0, sc.revealed_until-now):.2f}s, paused_for={sc.paused_for}")
+        lines.append("  Hiding backend: in-place (no window movement)")
+        for h, r in sc.home.items():
+            lines.append(f"  Tracked hwnd={h}, home={r}, collapsed_height={sc.min_h.get(h)}, "
+                         f"current={ww.raw_rect(h)}")
+    lines.append("Current visible Fenn windows:")
+    for w in ww.snapshot():
+        if ww.is_fenn(w):
+            lines.append(f"  hwnd={w.hwnd}, class={w.cls}, rect={w.rect}")
+    lines.append("Settings: " + ", ".join(f"{k}={v}" for k, v in sorted(settings.items())))
+    return "\n".join(lines)
+
+
+def debug_panel():
+    if not debug_open:
+        return []
+    report = debug_saved_report or debug_report()
+    return [fenn.card([
+        fenn.text("Troubleshooting", bold=True),
+        fenn.text(report, size="small", color="dim", mono=True, wrap=True),
+        fenn.text("Capture closes this page, waits 15 seconds, then saves and copies the report. Move your pointer into your browser.", size="small", wrap=True),
+        fenn.button("debug_capture", "Capture with panel closed", icon="timer"),
+        fenn.button("debug_copy", "Copy captured report" if debug_saved_report else "Copy report", icon="copy"),
+    ], gap=6)]
+
+
 # Events ----------------------------------------------------------------------
 
+@app.on("debug_toggle")
+def _(e):
+    global debug_open
+    debug_open = not debug_open
+    draw()
+
+
+@app.on("debug_copy")
+def _(e):
+    app.copy(debug_saved_report or debug_report())
+
+
+@app.on("debug_capture")
+def _(e):
+    global debug_capture_at
+    debug_capture_at = time.monotonic() + 15
+    app.close_page()
+
+
+@app.every(0.25)
+def capture_debug():
+    global debug_capture_at, debug_saved_report
+    if debug_capture_at is None or time.monotonic() < debug_capture_at:
+        return
+    debug_capture_at = None
+    debug_saved_report = debug_report()
+    app.save("debug-report", debug_saved_report)
+    app.copy(debug_saved_report)
+    draw()
+
+
 def set_setting(key, value):
+    if key == "animation":
+        show_all()
+        for sc in screens.values():
+            sc.window_error = ""
+            sc.move_resets = 0
+            sc.movable = False
     settings[key] = value
     if key == "instant_fallback" and not value:
         for sc in screens.values():
@@ -888,6 +930,20 @@ def _(e):
 def _(e):
     if e.get("kind") == "commit":
         set_setting("delay_ms", int(e.get("value", DEFAULTS["delay_ms"])))
+
+
+def set_animation_duration(key, event):
+    if event.get("kind") != "commit":
+        return
+    try:
+        value = int(event.get("value", DEFAULTS[key]))
+    except (TypeError, ValueError, OverflowError):
+        return
+    set_setting(key, min(max(value, 100), 2000))
+
+
+for key in ("hide_anim_ms", "show_anim_ms"):
+    app.on(key)(lambda e, k=key: set_animation_duration(k, e))
 
 
 @app.on("notch_width_pt")
@@ -986,8 +1042,10 @@ if __name__ == "__main__":
     status["parent"] = " → ".join(exe for _, exe in chain[:3]) or ""
     print(f"smart-hider: started by {status['parent'] or 'unknown'}; Fenn pids {sorted(ww.FENN_PIDS)}", file=sys.stderr)
     restore_after_crash()
-    watcher.start()
-    draw()
-    app.run()
-    watcher.stop()
-    show_all()
+    try:
+        watcher.start()
+        draw()
+        app.run()
+    finally:
+        watcher.stop()
+        show_all()
