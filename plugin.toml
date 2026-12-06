@@ -7,4 +7,4 @@ hotkey  = "ctrl+alt+shift+KeyH"
 page_size = [560, 330]
 description = "Hides the notch while a window is under it, and brings it back when you want it."
 author  = "johndih1"
-version = "1.14.1"
+version = "1.15.0"

@@ -96,10 +96,24 @@ if IS_WINDOWS:
     user32.MonitorFromWindow.restype = wintypes.HANDLE
     user32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(MONITORINFO)]
     user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    user32.WindowFromPoint.argtypes = [wintypes.POINT]
+    user32.WindowFromPoint.restype = wintypes.HWND
+    user32.SendMessageTimeoutW.argtypes = [wintypes.HWND, wintypes.UINT,
+        wintypes.WPARAM, wintypes.LPARAM, wintypes.UINT, wintypes.UINT,
+        ctypes.POINTER(ctypes.c_size_t)]
+    user32.SendMessageTimeoutW.restype = ctypes.c_ssize_t
+    user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+    user32.GetAsyncKeyState.restype = ctypes.c_short
     user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
     user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
                                     ctypes.c_int, ctypes.c_int, wintypes.UINT]
     user32.SetWindowRgn.argtypes = [wintypes.HWND, wintypes.HANDLE, wintypes.BOOL]
+    user32.BeginDeferWindowPos.argtypes = [ctypes.c_int]
+    user32.BeginDeferWindowPos.restype = wintypes.HANDLE
+    user32.DeferWindowPos.argtypes = [wintypes.HANDLE, wintypes.HWND, wintypes.HWND,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
+    user32.DeferWindowPos.restype = wintypes.HANDLE
+    user32.EndDeferWindowPos.argtypes = [wintypes.HANDLE]
     user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
     user32.SetWindowLongW.restype = ctypes.c_long
     user32.SetLayeredWindowAttributes.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_ubyte, wintypes.DWORD]
@@ -299,6 +313,62 @@ if IS_WINDOWS:
         p = wintypes.POINT()
         return (p.x, p.y) if user32.GetCursorPos(ctypes.byref(p)) else None
 
+    def pointer_on_fenn(x, y, homes):
+        """Use the window actually receiving the pointer, including child controls.
+
+        A transparent host's full bounding rectangle is not a hover region.
+        Return None only when Windows cannot identify a target.
+        """
+        hwnd = user32.WindowFromPoint(wintypes.POINT(x, y))
+        if not hwnd:
+            return None
+        root = user32.GetAncestor(hwnd, GA_ROOT) or hwnd
+        cls = _class(root)
+        if cls in ("FennBackdrop", "Winit Thread Event Target"):
+            return False
+        ex = user32.GetWindowLongW(root, GWL_EXSTYLE) & 0xFFFFFFFF
+        if ex & WS_EX_TRANSPARENT:
+            return False
+        pid = window_pid(root)
+        if root not in homes and pid not in FENN_PIDS and exe_name(pid) not in FENN_EXES:
+            return False
+        # Ask Fenn whether this pixel accepts input; its transparent host can
+        # cover a much larger rectangle than the visible panel. Never wait
+        # indefinitely for another process's UI thread.
+        hit = ctypes.c_size_t()
+        point = ((y & 0xFFFF) << 16) | (x & 0xFFFF)
+        ok = user32.SendMessageTimeoutW(root, 0x84, 0, point, 0x3, 15, ctypes.byref(hit))
+        if not ok:
+            return None
+        return ctypes.c_ssize_t(hit.value).value > 0
+
+    def capture_keys():
+        """Only the three modifiers/keys needed for Win+Shift+S; high bits only."""
+        down = lambda key: bool(user32.GetAsyncKeyState(key) & 0x8000)
+        chord = (down(0x5B) or down(0x5C)) and down(0x10)
+        return chord, chord and down(0x53)
+
+    def snipping_overlay():
+        """Find capture surfaces even when the floating snip toolbar has focus."""
+        found = []
+        def visit(hwnd, _):
+            if not is_visible(hwnd) or _cloaked(hwnd):
+                return True
+            # Persistent Snipping Tool editor windows have a normal caption.
+            style = user32.GetWindowLongW(hwnd, -16) & 0xFFFFFFFF
+            if style & 0x00C00000:
+                return True
+            r, m = window_rect(hwnd), monitor_of(hwnd)
+            if not (r and m and (r.right-r.left) >= (m.right-m.left)*0.9
+                    and (r.bottom-r.top) >= (m.bottom-m.top)*0.9):
+                return True
+            if exe_name(window_pid(hwnd)) in ("screenclippinghost.exe", "snippingtool.exe"):
+                found.append(hwnd)
+                return False
+            return True
+        user32.EnumWindows(WNDENUMPROC(visit), 0)
+        return bool(found)
+
     def is_window(hwnd):
         return bool(user32.IsWindow(hwnd))
 
@@ -312,6 +382,31 @@ if IS_WINDOWS:
 
     def hide(hwnd):
         user32.ShowWindow(hwnd, SW_HIDE)
+
+    def is_backdrop(hwnd):
+        return _class(hwnd) == "FennBackdrop"
+
+    def can_fade(hwnd):
+        # Changing the layered style on an acrylic backdrop can remove its
+        # material immediately. Never combine that with a separate pill wipe.
+        return not is_backdrop(hwnd) and (hwnd in _orig_ex or not (exstyle(hwnd) & WS_EX_LAYERED))
+
+    def hide_group(hwnds):
+        """Commit the visibility of all top-level notch layers together."""
+        hwnds = list(hwnds)
+        batch = user32.BeginDeferWindowPos(len(hwnds)) if hwnds else None
+        if batch:
+            flags = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0200 | 0x0080
+            for hwnd in hwnds:
+                batch = user32.DeferWindowPos(batch, hwnd, None, 0, 0, 0, 0, flags)
+                if not batch:
+                    break
+            if batch and user32.EndDeferWindowPos(batch):
+                return
+        # If batching is unavailable, remove content before acrylic. This
+        # avoids a frame of text floating over an already transparent pill.
+        for hwnd in sorted(hwnds, key=is_backdrop):
+            hide(hwnd)
 
     def show(hwnd):
         # Without taking focus from whatever the user is doing.
@@ -366,6 +461,9 @@ if IS_WINDOWS:
             gdi32.DeleteObject(rgn)  # ownership transfers only on success
             return False
 
+    def is_clipped(hwnd):
+        return hwnd in _clip_sizes
+
     def unclip(hwnd):
         _clip_sizes.pop(hwnd, None)
         user32.SetWindowRgn(hwnd, None, True)
@@ -384,8 +482,8 @@ if IS_WINDOWS:
                 return False
             _orig_ex[hwnd] = ex
             user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ctypes.c_long(ex | WS_EX_LAYERED).value)
-        user32.SetLayeredWindowAttributes(hwnd, 0, max(0, min(255, int(alpha))), LWA_ALPHA)
-        return True
+        return bool(user32.SetLayeredWindowAttributes(
+            hwnd, 0, max(0, min(255, int(alpha))), LWA_ALPHA))
 
     def unfade(hwnd):
         ex = _orig_ex.pop(hwnd, None)
@@ -451,6 +549,15 @@ else:  # Not Windows: nothing to watch.
     def window_rect(hwnd):
         return None
 
+    def pointer_on_fenn(x, y, homes):
+        return None
+
+    def capture_keys():
+        return False, False
+
+    def snipping_overlay():
+        return False
+
     def is_window(hwnd):
         return False
 
@@ -462,6 +569,16 @@ else:  # Not Windows: nothing to watch.
 
     def hide(hwnd):
         pass
+
+    def is_backdrop(hwnd):
+        return False
+
+    def can_fade(hwnd):
+        return False
+
+    def hide_group(hwnds):
+        for hwnd in hwnds:
+            hide(hwnd)
 
     def show(hwnd):
         pass
@@ -477,6 +594,9 @@ else:  # Not Windows: nothing to watch.
 
     def clip(hwnd, width, height):
         pass
+
+    def is_clipped(hwnd):
+        return False
 
     def unclip(hwnd):
         pass

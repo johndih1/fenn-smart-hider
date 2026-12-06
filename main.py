@@ -11,6 +11,7 @@ import fenn
 import media
 import winwatch as ww
 import recovery
+import capture
 
 app = fenn.Plugin()
 
@@ -18,6 +19,7 @@ DEFAULTS = {
     "enabled": True,      # smart hiding on
     "reveal": True,       # pointer held at the top edge brings the notch back
     "reveal_ms": 150,     # pop-up delay: hold the pointer at the top this long (a quick tab reach doesn't count)
+    "protect_screenshots": True,  # pause Smart Hider during native Windows snips
     "keep_for_media": True,  # peek when music starts or the song changes
     "peek_ms": 5000,         # ...for this long
     "active_only": False, # only the window in front counts
@@ -165,6 +167,7 @@ class Screen:
         self.anim = None         # (from, to, start, seconds, easing)
         self.covered_since = None
         self.revealed_until = 0.0
+        self.using = False        # countdown begins only on the leave transition
         self.fights = []
         self.paused_for = None   # window we gave up on (Fenn kept the notch over it)
         self.last_under = None
@@ -176,6 +179,7 @@ class Screen:
         self.fade = None         # (from, to, start, seconds, easing, mode) while animating in place
         self.window_error = ""
         self.move_resets = 0
+        self.frame_mode = None    # one effect for the entire notch layer group
         self.wiped = set()       # windows that fade can't handle, wiped instead
         self.edge_since = None   # pointer resting at the top edge since...
         self.edge_anchor = None  # ...around this point
@@ -223,11 +227,24 @@ class Screen:
         return ww.Rect(int(centre - half), self.monitor.top, int(centre + half),
                        int(self.monitor.top + settings["zone_pt"] * self.scale))
 
+    def hold_for_use(self, active, now):
+        """Hold indefinitely during use, then give the full stay time on leave."""
+        if active:
+            self.using = True
+            return True
+        if self.using:
+            self.using = False
+            self.revealed_until = now + settings["stay_ms"] / 1000
+        return now < self.revealed_until
+
     def pointer_on_notch(self, zone, x, y):
         """On the notch itself, or on Fenn's open panel. Not merely inside the
         big transparent window around it."""
-        if self.offset >= 1 or self.parked:
+        if self.offset >= 1 or self.parked or not ww.contains(self.monitor, x, y):
             return False
+        native = ww.pointer_on_fenn(x, y, self.home)
+        if native is not None:
+            return native
         for r in self.shape.values():
             if not self.overlay(r):
                 area = r
@@ -271,14 +288,41 @@ class Screen:
         return min(height, round(NOTCH_HEIGHT_PT * self.scale)) if self.overlay(r) else height
 
     def apply_vis(self, mode):
+        if self.frame_mode is None:
+            # Decide for the whole group before changing any window styles.
+            self.frame_mode = ("fade" if mode == "fade" and
+                               all(ww.can_fade(h) for h in self.home) else "wipe")
+        if self.frame_mode == "fade":
+            if all([ww.set_alpha(h, 255 * self.vis) for h in self.home]):
+                return
+            # Roll back every layer if one rejects opacity, rather than fading
+            # the acrylic while independently wiping the foreground.
+            for h in self.home:
+                ww.unfade(h)
+            self.frame_mode = "wipe"
+        # Content layers share a single screen-space edge even if their host
+        # windows have different top margins or transparent padding.
+        content = [h for h in self.home if not ww.is_backdrop(h)] or list(self.home)
+        top = min(self.home[h].top for h in content)
+        bottom = max(self.home[h].top + self.wipe_height(h) for h in content)
+        edge = top + round((bottom - top) * self.vis)
         for h, r in self.home.items():
-            if mode == "fade" and h not in self.wiped:
-                if ww.set_alpha(h, 255 * self.vis):
-                    continue
-                self.wiped.add(h)  # it draws its own transparency: wipe this one
-            ww.clip(h, r.right - r.left, self.wipe_height(h) * self.vis)
+            if ww.is_backdrop(h):
+                # A custom partial region can strip Windows' acrylic material
+                # before the pill disappears. Keep the backdrop intact until
+                # the final frame, then hide the layer group in one batch.
+                if self.vis > 0:
+                    if ww.is_clipped(h):
+                        ww.unclip(h)
+                elif not self.hidden:
+                    # Prepare a parked backdrop invisibly before reveal.
+                    ww.clip(h, r.right-r.left, 0)
+            else:
+                height = max(0, min(self.wipe_height(h), edge-r.top))
+                ww.clip(h, r.right-r.left, height)
 
     def clear_effects(self):
+        self.frame_mode = None
         for h in self.home:
             ww.unclip(h)
             ww.unfade(h)
@@ -303,6 +347,8 @@ class Screen:
             save_moved()
             return
         now = time.monotonic()
+        if self.fade is None:
+            self.frame_mode = None
         if not hidden and self.parked:
             # Start invisible, show at the old spot, then animate in.
             self.vis = 0.0
@@ -326,8 +372,7 @@ class Screen:
             return True
         self.fade = None
         if self.hidden:
-            for h in self.home:
-                ww.hide(h)
+            ww.hide_group(self.home)
             self.parked = True
         else:
             self.clear_effects()
@@ -347,6 +392,7 @@ class Screen:
             self.parked = False
         self.clear_effects()
         self.vis, self.fade = 1.0, None
+        self.using = False
         self.offset, self.anim, self.hidden, self.probe_at = 0.0, None, False, None
         # Recovery for older builds runs once at startup; normal cleanup only
         # restores visibility and leaves Fenn's own window placement alone.
@@ -506,6 +552,8 @@ def quick_reveal(now):
         if not sc.home or not pointer_near_top(sc, x, y):
             continue
         near = True
+        if not sc.hidden:
+            sc.hold_for_use(sc.pointer_on_notch(sc.zone(), x, y) or app.page_open, now)
         if sc.hidden:
             _, _, ready = sc.rest(x, y, now, sc.zone(), on_notch_spot(sc, x, y))
             if ready:
@@ -531,6 +579,21 @@ def on_notch_spot(sc, x, y):
 def tick():
     global last_scan
     now = time.monotonic()
+    if settings["enabled"] and settings["protect_screenshots"] and capture_guard.active(now):
+        # Preserve visibility as it was when capture started. Cancel a pending
+        # hide, but never pop a fully hidden notch into somebody's screenshot.
+        changed = False
+        for sc in screens.values():
+            sc.covered_since = None
+            sc.revealed_until = max(sc.revealed_until, now + settings["stay_ms"] / 1000)
+            if sc.fade is not None and not sc.parked:
+                sc.clear_effects()
+                sc.hidden, sc.vis, sc.fade = False, 1.0, None
+                changed = True
+        if changed:
+            save_moved()
+        app.retime(tick, EDGE_POLL)
+        return
     animating = any(sc.anim is not None or sc.fade is not None for sc in screens.values())
     if animating:
         # Mid-animation: only draw the next frame (no window scan, which could
@@ -539,7 +602,7 @@ def tick():
         # going away -> bring it straight back.
         pointer = ww.cursor()
         for sc in screens.values():
-            if sc.hidden and pointer is not None and sc.home and on_notch_spot(sc, *pointer):
+            if sc.hidden and pointer is not None and sc.home and (on_notch_spot(sc, *pointer) or sc.pointer_on_notch(sc.zone(), *pointer)):
                 sc.revealed_until = now + settings["stay_ms"] / 1000
                 sc.slide(False, now)
         still = any([sc.step(now) or sc.step_fade(now) for sc in screens.values()])
@@ -578,6 +641,7 @@ def tick():
             # (a video timer) must not cause a redraw 5 times a second.
             covering_name = (ww.title(under.hwnd) or under.exe) if app.page_open else under.exe or "a window"
 
+        inside = edge = False
         media_hold = settings["keep_for_media"] and playing["now"] and now < playing["peek_until"]
         if pointer is not None:
             x, y = pointer
@@ -585,14 +649,14 @@ def tick():
             on_screen = m.left <= x < m.right and m.top <= y < m.bottom  # not a monitor above/beside
             # Up only for the music, with a window under it: is the user going
             # for the notch, or for the tabs near it?
-            media_only = media_hold and under is not None and not sc.expanded() and sc.revealed_until <= now
+            media_only = media_hold and under is not None and not sc.expanded() and not sc.using and sc.revealed_until <= now
             # On the notch itself (its spot, a little margin around it).
             pill = sc.pill()
             spot_margin = SPOT_MARGIN_PT * sc.scale
             on_spot = on_screen and ww.contains(
                 ww.Rect(pill.left - spot_margin, pill.top, pill.right + spot_margin, pill.bottom + spot_margin), x, y)
             # The mouse on the notch always counts as using it, music or not.
-            inside = sc.pointer_on_notch(zone, x, y) and (on_spot or not media_only)
+            inside = sc.pointer_on_notch(zone, x, y)
             # Bringing it back: rest at the top edge over the notch, or on the
             # notch's spot. A quick reach for browser tabs sweeps or clicks and
             # moves on, so it doesn't. With a monitor above, pushing up doesn't
@@ -616,9 +680,8 @@ def tick():
                     sc.tab_reach_until = now + TAB_GRACE
             else:
                 sc.near_since = None
-            if inside or edge:
-                sc.revealed_until = now + settings["stay_ms"] / 1000  # lasts a while after you leave it
-        held = (sc.revealed_until > now or app.page_open or sc.paused_for is not None
+        interacting = sc.hold_for_use(inside or edge or app.page_open or (pointer is None and sc.using), now)
+        held = (interacting or sc.paused_for is not None
                 or (media_hold and sc.tab_reach_until <= now)  # music: keep showing it (not over your tabs)
                 or (sc.expanded() and sc.offset < 1 and not sc.parked))  # Fenn's panel is open
 
@@ -662,8 +725,10 @@ def why_not_hidden(now):
         if (settings["keep_for_media"] and playing["now"] and now < playing["peek_until"]
                 and sc.tab_reach_until <= now):
             return "Showing what's playing for a moment (the song changed)."
+        if sc.using:
+            return "Kept visible while you use the notch."
         if sc.revealed_until > now:
-            return "Kept visible: the pointer is on the notch."
+            return "Waiting after you left the notch."
         if app.page_open:
             return "Kept visible while this page is open. Close it to test."
         if sc.expanded():
@@ -763,6 +828,9 @@ def draw():
                       fenn.spacer(),
                       fenn.slider("reveal_ms", settings["reveal_ms"], min=0, max=1000, step=50, width=220),
                       fenn.text(f"{settings['reveal_ms']} ms", size="small", color="dim")], align="center"),
+            fenn.row([fenn.column([fenn.text("Protect Windows screenshots"),
+                                   fenn.text("Pause auto-hiding during Win + Shift + S capture.", size="small", color="dim")], gap=0),
+                      fenn.spacer(), fenn.toggle("protect_screenshots", settings["protect_screenshots"])], align="center"),
             fenn.row([fenn.text("Only the window in front counts"), fenn.spacer(),
                       fenn.toggle("active_only", settings["active_only"])], align="center"),
             fenn.row([fenn.text("Animation"), fenn.spacer(),
@@ -820,7 +888,7 @@ def set_setting(key, value):
     draw()
 
 
-for key in ("enabled", "reveal", "active_only", "instant_fallback", "keep_for_media"):
+for key in ("enabled", "reveal", "active_only", "instant_fallback", "keep_for_media", "protect_screenshots"):
     app.on(key)(lambda e, k=key: set_setting(k, bool(e.get("value"))))
 
 
@@ -898,6 +966,9 @@ def _(m):
     draw()
 
 
+capture_guard = capture.ScreenshotGuard(ww.capture_keys, ww.snipping_overlay,
+                                       lambda: settings["protect_screenshots"])
+
 watcher = media.MediaWatcher(lambda on: app.post({"type": "x-media", "playing": on}),
                              lambda err: app.post({"type": "x-media", "error": err}),
                              lambda code: app.post({"type": "x-media", "track": code}))
@@ -936,6 +1007,7 @@ def _(m):
 def _(m):
     # Never leave the notch hidden when the plugin stops.
     watcher.stop()
+    capture_guard.stop()
     show_all()
 
 
@@ -948,8 +1020,10 @@ if __name__ == "__main__":
     restore_after_crash()
     try:
         watcher.start()
+        capture_guard.start()
         draw()
         app.run()
     finally:
         watcher.stop()
+        capture_guard.stop()
         show_all()
